@@ -8,9 +8,11 @@
 # ]
 # ///
 import argparse
+import json
 import os
 import re
 import subprocess
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import pandas as pd
@@ -21,7 +23,12 @@ METRICS: list[str] = [
     "butteraugli",
     "fcvvdp",
     "fssimu2",
+    "ms_ssim",
+    "psnr",
+    "psnr_hvs",
+    "ssim",
     "ssimulacra2",
+    "vmaf_neg",
 ]
 
 
@@ -79,6 +86,34 @@ def fssimu2(src_path: str, dst_path: str) -> float | None:
         return None
 
 
+def ms_ssim(src_path: str, dst_path: str) -> float | None:
+    if not (os.path.exists(src_path) and os.path.exists(dst_path)):
+        return None
+    _, _, ms_ssim, _, _ = compute_ffmpeg_metrics(src_path, dst_path)
+    return ms_ssim
+
+
+def psnr(src_path: str, dst_path: str) -> float | None:
+    if not (os.path.exists(src_path) and os.path.exists(dst_path)):
+        return None
+    psnr, _, _, _, _ = compute_ffmpeg_metrics(src_path, dst_path)
+    return psnr
+
+
+def psnr_hvs(src_path: str, dst_path: str) -> float | None:
+    if not (os.path.exists(src_path) and os.path.exists(dst_path)):
+        return None
+    _, _, _, _, psnr_hvs = compute_ffmpeg_metrics(src_path, dst_path)
+    return psnr_hvs
+
+
+def ssim(src_path: str, dst_path: str) -> float | None:
+    if not (os.path.exists(src_path) and os.path.exists(dst_path)):
+        return None
+    _, ssim, _, _, _ = compute_ffmpeg_metrics(src_path, dst_path)
+    return ssim
+
+
 def ssimulacra2(src_path: str, dst_path: str) -> float | None:
     if not (os.path.exists(src_path) and os.path.exists(dst_path)):
         return None
@@ -98,10 +133,84 @@ def ssimulacra2(src_path: str, dst_path: str) -> float | None:
         return None
 
 
+def vmaf_neg(src_path: str, dst_path: str) -> float | None:
+    if not (os.path.exists(src_path) and os.path.exists(dst_path)):
+        return None
+    _, _, _, vmaf, _ = compute_ffmpeg_metrics(src_path, dst_path)
+    return vmaf
+
+
+def compute_ffmpeg_metrics(
+    src_path: str, dst_path: str
+) -> tuple[float, float, float, float, float]:
+    def get_filtergraph(vmaf_log_path: str, do_ms_ssim: bool) -> str:
+        return (
+            f"[0:v]format=yuv444p,split=3[dist0][dist1][dist2];"
+            f"[1:v]format=yuv444p,split=3[ref0][ref1][ref2];"
+            f"[dist0][ref0]libvmaf=model=version=vmaf_v0.6.1neg:log_fmt=json:log_path={vmaf_log_path}:feature=name=psnr_hvs{'|name=float_ms_ssim' if do_ms_ssim else ''};"
+            "[dist1][ref1]ssim;"
+            "[dist2][ref2]psnr"
+        )
+
+    ssim: float = 0.0
+    psnr: float = 0.0
+    ms_ssim: float = 0.0
+    vmaf: float = 0.0
+    psnr_hvs: float = 0.0
+
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".json", delete=False
+    ) as vmaf_log:
+        vmaf_log_path = vmaf_log.name
+
+    filtergraph = get_filtergraph(vmaf_log_path, True)
+
+    cmd: list[str] = [
+        "ffmpeg",
+        "-hide_banner",
+        "-i",
+        dst_path,
+        "-i",
+        src_path,
+        "-lavfi",
+        filtergraph,
+        "-f",
+        "null",
+        "-",
+    ]
+
+    process = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
+        text=True,
+    )
+    _, stderr_output = process.communicate()
+
+    with open(vmaf_log_path) as f:
+        vmaf_data = json.load(f)
+        vmaf = vmaf_data["pooled_metrics"]["vmaf"]["mean"]
+        psnr_hvs = vmaf_data["pooled_metrics"]["psnr_hvs"]["mean"]
+        ms_ssim = vmaf_data["pooled_metrics"]["float_ms_ssim"]["mean"] * 100
+    os.remove(vmaf_log_path)
+
+    ssim_match = re.search(r"SSIM\s+Y:([\d\.]+)", stderr_output)
+    if ssim_match:
+        ssim = float(ssim_match.group(1)) * 100
+
+    psnr_match = re.search(r"PSNR.*?y:([\d\.]+)", stderr_output)
+    if psnr_match:
+        psnr = float(psnr_match.group(1))
+
+    return psnr, ssim, ms_ssim, vmaf, psnr_hvs
+
+
 def evaluate_predictions(
     csv_path: str,
     base_dir: str,
     workers: int,
+    metric: str,
 ) -> None:
     df = pd.read_csv(csv_path)
 
@@ -111,7 +220,7 @@ def evaluate_predictions(
     predictions: list[float | None] = [None] * len(df)
     with ThreadPoolExecutor(max_workers=workers) as executor:
         future_to_idx = {
-            executor.submit(butteraugli, ref, dist): i
+            executor.submit(globals()[metric], ref, dist): i
             for i, (ref, dist) in enumerate(zip(src_paths, dst_paths, strict=True))
         }
         for future in tqdm(as_completed(future_to_idx), total=len(future_to_idx)):
@@ -174,7 +283,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    evaluate_predictions(args.csv, args.base_dir, args.workers)
+    evaluate_predictions(args.csv, args.base_dir, args.workers, args.metric)
 
     print("full results saved to 'predictions_with_correlations.csv'")
     print("correlations saved to 'correlation_metrics.txt'")
