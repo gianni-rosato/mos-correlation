@@ -22,6 +22,7 @@ from tqdm import tqdm
 METRICS: list[str] = [
     "butteraugli",
     "fcvvdp",
+    "fmetrics",
     "fssimu2",
     "ms_ssim",
     "psnr",
@@ -29,6 +30,14 @@ METRICS: list[str] = [
     "ssim",
     "ssimulacra2",
     "vmaf_neg",
+]
+
+FM_METRICS: list[str] = [
+    "butter",
+    "cvvdp",
+    "iwssim",
+    "msssim",
+    "ssimu2",
 ]
 
 
@@ -60,6 +69,25 @@ def fcvvdp(src_path: str, dst_path: str) -> float | None:
         if process.returncode != 0:
             raise subprocess.CalledProcessError(process.returncode, cmd, stderr)
         m = re.search(r"JOD:\s*([\d\.]+)", stderr)
+        if m:
+            return float(m.group(1))
+    except (subprocess.CalledProcessError, ValueError) as e:
+        print(f"Error processing {src_path} and {dst_path}: {e}")
+        return None
+
+
+def fmetrics(src_path: str, dst_path: str, metric: str) -> float | None:
+    if not (os.path.exists(src_path) and os.path.exists(dst_path)):
+        return None
+    try:
+        cmd = f'fmetrics "{metric}" "{src_path}" "{dst_path}"'
+        process = subprocess.Popen(
+            cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        stdout, stderr = process.communicate()
+        if process.returncode != 0:
+            raise subprocess.CalledProcessError(process.returncode, cmd, stderr)
+        m = re.search(r"^\s*(\d+(?:\.\d+)?)\s*$", stderr, re.MULTILINE)
         if m:
             return float(m.group(1))
     except (subprocess.CalledProcessError, ValueError) as e:
@@ -211,6 +239,7 @@ def evaluate_predictions(
     base_dir: str,
     workers: int,
     metric: str,
+    fm_metric: str,
 ) -> None:
     df = pd.read_csv(csv_path)
 
@@ -219,10 +248,17 @@ def evaluate_predictions(
 
     predictions: list[float | None] = [None] * len(df)
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        future_to_idx = {
-            executor.submit(globals()[metric], ref, dist): i
-            for i, (ref, dist) in enumerate(zip(src_paths, dst_paths, strict=True))
-        }
+        future_to_idx = {}
+        if metric != "fmetrics":
+            future_to_idx = {
+                executor.submit(globals()[metric], ref, dist): i
+                for i, (ref, dist) in enumerate(zip(src_paths, dst_paths, strict=True))
+            }
+        else:
+            future_to_idx = {
+                executor.submit(fmetrics, ref, dist, fm_metric): i
+                for i, (ref, dist) in enumerate(zip(src_paths, dst_paths, strict=True))
+            }
         for future in tqdm(as_completed(future_to_idx), total=len(future_to_idx)):
             idx = future_to_idx[future]
             predictions[idx] = future.result()
@@ -281,9 +317,19 @@ def main() -> None:
         choices=METRICS,
         help="Metric to compute (default: ssimulacra2)",
     )
+    parser.add_argument(
+        "-fm",
+        "--fm-metric",
+        type=str,
+        default="ssimu2",
+        choices=FM_METRICS,
+        help="fmetrics metric to compute (default: ssimu2)",
+    )
     args = parser.parse_args()
 
-    evaluate_predictions(args.csv, args.base_dir, args.workers, args.metric)
+    evaluate_predictions(
+        args.csv, args.base_dir, args.workers, args.metric, args.fm_metric
+    )
 
     print("full results saved to 'predictions_with_correlations.csv'")
     print("correlations saved to 'correlation_metrics.txt'")
